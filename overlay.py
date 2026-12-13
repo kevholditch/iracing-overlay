@@ -54,6 +54,7 @@ class Car:
     pos: int = 0
     cls_pos: int = 0
     lap: int = 0
+    lap_completed: int = -1
     pct: float = 0.0
     est_time: float = 0.0
     f2_time: float = 0.0
@@ -79,6 +80,12 @@ class Snapshot:
     track: str = ""
     track_temp: str = ""
     connected: bool = True
+    incidents: int = -1
+    inc_limit: str = ""
+    laps_total: int = -1
+    fuel: float = -1.0
+    flags: int = 0
+    session_num: int = 0
 
     @property
     def is_race(self) -> bool:
@@ -150,6 +157,7 @@ class IRacingSource:
             est, f2 = g("CarIdxEstTime"), g("CarIdxF2Time")
             last, best = g("CarIdxLastLapTime"), g("CarIdxBestLapTime")
             pit, surf = g("CarIdxOnPitRoad"), g("CarIdxTrackSurface")
+            lapc = g("CarIdxLapCompleted")
 
             cars = []
             for idx, d in self._drivers.items():
@@ -166,6 +174,7 @@ class IRacingSource:
                     lic=str(d.get("LicString") or ""),
                     lic_color=_hex_color(d.get("LicColor")),
                     pos=pos[idx], cls_pos=cpos[idx], lap=lap[idx], pct=pct[idx],
+                    lap_completed=lapc[idx] if idx < len(lapc) else -1,
                     est_time=est[idx], f2_time=f2[idx],
                     last_lap=last[idx], best_lap=best[idx],
                     on_pit=bool(pit[idx]),
@@ -175,7 +184,12 @@ class IRacingSource:
 
             sess_num = ir["SessionNum"] or 0
             sessions = (ir["SessionInfo"] or {}).get("Sessions", [])
-            stype = sessions[sess_num].get("SessionType", "") if sess_num < len(sessions) else ""
+            sess = sessions[sess_num] if sess_num < len(sessions) else {}
+            stype = sess.get("SessionType", "")
+            try:
+                laps_total = int(sess.get("SessionLaps"))
+            except (TypeError, ValueError):
+                laps_total = -1  # "unlimited" = timed session
             wk = ir["WeekendInfo"] or {}
             ref = self._ref_lap
             me = next((c for c in cars if c.is_player), None)
@@ -188,6 +202,12 @@ class IRacingSource:
                 laps_remain=ir["SessionLapsRemainEx"] if ir["SessionLapsRemainEx"] is not None else -1,
                 track=wk.get("TrackDisplayShortName", ""),
                 track_temp=str(wk.get("TrackSurfaceTemp", "")),
+                incidents=ir["PlayerCarMyIncidentCount"] if ir["PlayerCarMyIncidentCount"] is not None else -1,
+                inc_limit=str((wk.get("WeekendOptions") or {}).get("IncidentLimit", "")),
+                laps_total=laps_total,
+                fuel=ir["FuelLevel"] if ir["FuelLevel"] is not None else -1.0,
+                flags=ir["SessionFlags"] or 0,
+                session_num=sess_num,
             )
         finally:
             ir.unfreeze_var_buffer_latest()
@@ -246,9 +266,15 @@ class DemoSource:
         for i, c in enumerate(overall, 1):
             c.pos = i
             c.f2_time = (leader.dist - c.dist) * self.pace[leader.idx]
+        for c in self.cars:
+            c.lap_completed = c.lap
+        me = self.cars[self.player]
+        flags = 0x4 | (0x20 if int(t / 20) % 4 == 3 else 0)  # green, blue flag now and then
         return Snapshot(cars=self.cars, player_idx=self.player, ref_lap=self.pace[self.player],
                         session_type="Race", time_remain=max(0, 2700 - t),
-                        track="Spa", track_temp="31.4 C")
+                        track="Spa", track_temp="31.4 C",
+                        incidents=2 + int(t / 150), inc_limit="17", laps_total=-1,
+                        fuel=max(0.0, 95.0 - me.dist * 3.1), flags=flags)
 
 
 # --------------------------------------------------------------------------
@@ -354,6 +380,131 @@ def _trim_class(rows: list[StandRow], cfg: dict) -> list[StandRow]:
     return [rows[i] for i in sorted(keep) if i < len(rows)]
 
 
+class FuelTracker:
+    """Learns average fuel used per lap from the player's last few green laps."""
+
+    def __init__(self, keep: int = 5):
+        self.keep = keep
+        self.samples: list[float] = []
+        self._last_lap = None
+        self._last_fuel = None
+        self._session = None
+
+    def update(self, s: Snapshot, me: Car):
+        if s.session_num != self._session:
+            self.samples, self._last_lap, self._last_fuel, self._session = [], None, None, s.session_num
+        if s.fuel < 0 or me.lap_completed < 0:
+            return
+        if self._last_lap is not None and me.lap_completed == self._last_lap + 1 and self._last_fuel is not None:
+            used = self._last_fuel - s.fuel
+            if 0 < used < 50 and not me.on_pit:  # ignore refuels / pit laps
+                self.samples = (self.samples + [used])[-self.keep:]
+        if me.lap_completed != self._last_lap:
+            self._last_lap, self._last_fuel = me.lap_completed, s.fuel
+
+    @property
+    def per_lap(self) -> float:
+        return sum(self.samples) / len(self.samples) if self.samples else 0.0
+
+
+def estimate_irating_change(s: Snapshot, me: Car) -> int | None:
+    """Projected iRating change if the race finished in the current class positions.
+    Uses the community-derived iRacing formula, so treat it as an estimate."""
+    field = [c for c in s.cars if c.cls_name == me.cls_name and c.irating > 0 and c.cls_pos > 0]
+    if not s.is_race or len(field) < 2 or me not in field or me.cls_pos <= 0:
+        return None
+    br1 = 1600 / math.log(2)
+
+    def chance(a, b):
+        ea, eb = math.exp(-a / br1), math.exp(-b / br1)
+        return ((1 - ea) * eb) / ((1 - eb) * ea + (1 - ea) * eb)
+
+    n = len(field)
+    expected = sum(chance(c.irating, me.irating) for c in field) - 0.5
+    fudge = ((n / 2) - me.cls_pos) / 100
+    return round((n - me.cls_pos - expected - fudge) * 200 / n)
+
+
+def player_bar(s: Snapshot, fuel_per_lap: float) -> list[tuple[str, str, QColor | None]]:
+    me = s.player()
+    if not me:
+        return []
+    cls_count = sum(1 for c in s.cars if c.cls_name == me.cls_name)
+    pos = me.cls_pos or me.pos
+    done = me.lap_completed if me.lap_completed >= 0 else max(0, me.lap - 1)
+    lap_now = done + 1
+    lap_txt = f"{lap_now} / {s.laps_total}" if s.laps_total > 0 else str(lap_now)
+
+    # remaining
+    clock = fmt_clock(s.time_remain)
+    if s.laps_total > 0:
+        left = f"{max(0, s.laps_total - done)} laps"
+    elif clock:
+        est = math.ceil(s.time_remain / s.ref_lap) if s.ref_lap and s.time_remain > 0 else 0
+        left = f"{clock}  ~{est} laps" if est else clock
+    else:
+        left = "-"
+
+    # incidents
+    inc_col = None
+    try:
+        lim = int(s.inc_limit)
+        inc_txt = f"{s.incidents}x / {lim}x"
+        if s.incidents >= lim - 4:
+            inc_col = QColor(255, 90, 80)
+        elif s.incidents >= lim / 2:
+            inc_col = PIT
+    except ValueError:
+        inc_txt = f"{s.incidents}x" if s.incidents >= 0 else "-"
+
+    # fuel
+    if s.fuel >= 0:
+        fuel_txt = f"{s.fuel:.1f} L"
+        fuel_col = None
+        if fuel_per_lap > 0:
+            laps_fuel = s.fuel / fuel_per_lap
+            fuel_txt += f" · {laps_fuel:.1f} laps"
+            if laps_fuel < 2:
+                fuel_col = QColor(255, 90, 80)
+            elif laps_fuel < 4:
+                fuel_col = PIT
+    else:
+        fuel_txt, fuel_col = "-", None
+
+    ir = estimate_irating_change(s, me)
+    ir_txt = "-" if ir is None else f"{ir:+d}"
+    ir_col = None if ir is None else (QColor(90, 220, 120) if ir >= 0 else QColor(255, 90, 80))
+
+    return [
+        ("Pos", f"P{pos} / {cls_count}" if pos else "-", None),
+        ("Lap", lap_txt, None),
+        ("Left", left, None),
+        ("Incidents", inc_txt, inc_col),
+        ("Fuel", fuel_txt, fuel_col),
+        ("Last", fmt_lap(me.last_lap), None),
+        ("Best", fmt_lap(me.best_lap), None),
+        ("iR est", ir_txt, ir_col),
+    ]
+
+
+FLAG_STYLES = [  # (bitmask, label, colour) in priority order
+    (0x1, "CHEQUERED", QColor(230, 230, 230)),
+    (0x10, "RED FLAG", QColor(220, 40, 40)),
+    (0x10000, "BLACK FLAG", QColor(10, 10, 10)),
+    (0x100000, "MEATBALL", QColor(255, 120, 0)),
+    (0x8 | 0x100 | 0x4000 | 0x8000, "YELLOW", QColor(240, 200, 0)),
+    (0x20, "BLUE FLAG", QColor(40, 110, 240)),
+    (0x2, "WHITE FLAG", QColor(240, 240, 240)),
+]
+
+
+def flag_state(flags: int) -> tuple[str, QColor] | None:
+    for mask, label, col in FLAG_STYLES:
+        if flags & mask:
+            return label, col
+    return None
+
+
 def fmt_lap(t: float) -> str:
     if t is None or t <= 0:
         return "--:--.---"
@@ -397,6 +548,8 @@ class Panel(QWidget):
         self.setWindowTitle(f"iRacing overlay - {title}")
         self.rows: list = []
         self.subtitle = ""
+        self.extra_rows = 0
+        self.title_tint: QColor | None = None
         self._drag: QPoint | None = None
         self.apply_font()
         c = app.cfg[key]
@@ -435,7 +588,7 @@ class Panel(QWidget):
     # -- painting -------------------------------------------------------------
     def set_rows(self, rows, subtitle=""):
         self.rows, self.subtitle = rows, subtitle
-        h = self.row_h * (len(rows) + 2) + 6
+        h = self.row_h * (len(rows) + 2 + self.extra_rows) + 6 + (4 if self.extra_rows else 0)
         if self.width() != self.width_ or self.height() != h:
             self.setFixedSize(self.width_, h)
         self.update()
@@ -447,16 +600,20 @@ class Panel(QWidget):
         p.setPen(Qt.NoPen)
         p.drawRoundedRect(self.rect(), 6, 6)
         # title bar
-        p.setBrush(HEADER_BG)
+        p.setBrush(self.title_tint or HEADER_BG)
         p.drawRoundedRect(QRect(0, 0, self.width(), self.row_h + 2), 6, 6)
         p.setFont(self.font_b)
-        p.setPen(TEXT)
+        tint_light = self.title_tint is not None and self.title_tint.lightness() > 140
+        p.setPen(QColor(0, 0, 0) if tint_light else TEXT)
         p.drawText(QRect(10, 0, self.width() - 20, self.row_h + 2), Qt.AlignVCenter | Qt.AlignLeft, self.title)
         p.setFont(self.font_s)
-        p.setPen(DIM)
+        p.setPen(QColor(0, 0, 0) if tint_light else (TEXT if self.title_tint else DIM))
         p.drawText(QRect(10, 0, self.width() - 20, self.row_h + 2), Qt.AlignVCenter | Qt.AlignRight, self.subtitle)
-        # column headings
         y = self.row_h + 4
+        y = self.paint_extra(p, y)
+        # column headings
+        p.setFont(self.font_s)
+        p.setPen(DIM)
         x = 8
         for name, w, align in self.columns:
             p.drawText(QRect(x, y, w * self.ch, self.row_h), Qt.AlignVCenter | _align(align), name)
@@ -466,6 +623,9 @@ class Panel(QWidget):
             self.paint_row(p, row, QRect(0, y, self.width(), self.row_h), i)
             y += self.row_h
         p.end()
+
+    def paint_extra(self, p: QPainter, y: int) -> int:
+        return y
 
     def paint_row(self, p: QPainter, row, rect: QRect, i: int):
         raise NotImplementedError
@@ -538,6 +698,31 @@ class StandingsPanel(Panel):
             ("P", 4, "c"), ("#", 5, "c"), ("Driver", 22, "l"), ("Lic", 8, "c"),
             ("iR", 6, "r"), ("Gap", 8, "r"), ("Int", 7, "r"),
             ("Last", 10, "r"), ("Best", 10, "r")])
+        self.bar: list = []
+        self.extra_rows = 2
+
+    def set_bar(self, bar):
+        self.bar = bar
+        self.extra_rows = 2 if bar else 0
+
+    def paint_extra(self, p, y):
+        if not self.bar:
+            return y
+        per_row = 4
+        cell_w = (self.width() - 16) / per_row
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 18))
+        p.drawRoundedRect(QRect(6, y, self.width() - 12, self.row_h * 2), 4, 4)
+        for i, (label, value, col) in enumerate(self.bar):
+            r, c = divmod(i, per_row)
+            cell = QRect(int(8 + c * cell_w + 4), y + r * self.row_h, int(cell_w - 10), self.row_h)
+            p.setFont(self.font_s)
+            p.setPen(DIM)
+            p.drawText(cell, Qt.AlignVCenter | Qt.AlignLeft, label)
+            p.setFont(self.font_b)
+            p.setPen(col or TEXT)
+            p.drawText(cell, Qt.AlignVCenter | Qt.AlignRight, value)
+        return y + self.row_h * 2 + 4
 
     def paint_row(self, p, row: StandRow, rect, i):
         c = row.car
@@ -578,6 +763,7 @@ class OverlayApp:
         self.cfg = self.load_config()
         self.source = DemoSource() if demo else IRacingSource()
         self.snapshot: Snapshot | None = None
+        self.fuel = FuelTracker()
         self.relative = RelativePanel(self)
         self.standings = StandingsPanel(self)
         self.timer = QTimer()
@@ -619,13 +805,21 @@ class OverlayApp:
             return
         s = self.snapshot
         if s is None:
+            self.standings.set_bar([])
             for p in (self.relative, self.standings):
+                p.title_tint = None
                 p.set_rows([], "waiting for iRacing...")
             return
+        me = s.player()
+        if me:
+            self.fuel.update(s, me)
+        self.standings.set_bar(player_bar(s, self.fuel.per_lap))
+        flag = flag_state(s.flags)
+        self.standings.title_tint = flag[1] if flag else None
         clock = fmt_clock(s.time_remain)
         sub = s.session_type + (f"  {clock}" if clock else "")
-        if s.laps_remain and 0 < s.laps_remain < 32767:
-            sub += f"  {s.laps_remain} laps"
+        if flag:
+            sub = f"{flag[0]}   " + sub
         rc = self.cfg["relative"]
         self.relative.set_rows(compute_relative(s, rc["ahead"], rc["behind"]),
                                f"{s.track}  {s.track_temp}".strip())

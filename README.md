@@ -27,7 +27,18 @@ In iRacing, set the display mode to **Borderless Windowed** (Options → Graphic
 - Red name: the car is laps ahead of you, so let it by.
 - Blue name: you've lapped this car.
 
-**Standings**: grouped by class, fastest class first, with gap to the class leader, interval to the car ahead, and last and best laps. The overall fastest lap is shown in purple. Big classes are trimmed to the top 3 plus the cars around you. The header shows the session type and the time or laps remaining.
+**Standings**: a stats bar for you at the top shows:
+- class position
+- current lap (out of the total in lap races)
+- time and estimated laps remaining
+- incidents against the limit (amber at half, red near DQ)
+- fuel in litres and laps of fuel left, learned from your last 5 green laps
+- last and best lap
+- projected iRating change if the race ended now, using the community formula, so it's an estimate
+
+The title bar takes the colour of the current flag (yellow, blue, white, chequered, red, black, meatball).
+
+Below the bar, the table is grouped by class, fastest class first, with gap to the class leader, interval to the car ahead, and last and best laps. The overall fastest lap is shown in purple. Big classes are trimmed to the top 3 plus the cars around you. The header shows the session type and the time or laps remaining.
 
 ## Tweaks
 Edit `overlay_config.json`, which is created after the first move, to change:
