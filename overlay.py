@@ -1,0 +1,679 @@
+"""
+iRacing overlay - Relative + Standings (RaceLab-style)
+
+Run:      python overlay.py           (connects to iRacing, waits if not running)
+Demo:     python overlay.py --demo    (fake multi-class field, no iRacing needed)
+
+Controls: drag a panel to move it; right-click for lock / opacity / reset / quit.
+iRacing must be in Borderless Windowed or Windowed mode (overlays can't draw
+on top of exclusive full screen).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtWidgets import QApplication, QMenu, QWidget
+
+# When packaged as an .exe, keep the config next to the .exe (not in the temp unpack dir)
+_BASE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+CONFIG_PATH = _BASE_DIR / "overlay_config.json"
+
+DEFAULT_CONFIG = {
+    "opacity": 0.9,
+    "font_size": 11,
+    "locked": False,
+    "relative": {"x": 60, "y": 500, "ahead": 4, "behind": 4, "visible": True},
+    "standings": {"x": 60, "y": 60, "top_per_class": 3, "around_player": 2,
+                  "max_rows_per_class": 10, "visible": True},
+}
+
+
+# --------------------------------------------------------------------------
+# Data model
+# --------------------------------------------------------------------------
+@dataclass
+class Car:
+    idx: int
+    name: str
+    number: str
+    cls_name: str
+    cls_color: str
+    cls_est_lap: float
+    irating: int
+    lic: str
+    lic_color: str
+    pos: int = 0
+    cls_pos: int = 0
+    lap: int = 0
+    pct: float = 0.0
+    est_time: float = 0.0
+    f2_time: float = 0.0
+    last_lap: float = -1.0
+    best_lap: float = -1.0
+    on_pit: bool = False
+    in_world: bool = True
+    is_player: bool = False
+
+    @property
+    def dist(self) -> float:
+        return self.lap + self.pct
+
+
+@dataclass
+class Snapshot:
+    cars: list[Car]
+    player_idx: int
+    ref_lap: float
+    session_type: str = "Race"
+    time_remain: float = -1
+    laps_remain: int = -1
+    track: str = ""
+    track_temp: str = ""
+    connected: bool = True
+
+    @property
+    def is_race(self) -> bool:
+        return "race" in self.session_type.lower()
+
+    def player(self) -> Car | None:
+        return next((c for c in self.cars if c.idx == self.player_idx), None)
+
+
+def _hex_color(v, default="#888888") -> str:
+    try:
+        if isinstance(v, str):
+            v = int(v, 16)
+        return f"#{int(v) & 0xFFFFFF:06x}"
+    except (TypeError, ValueError):
+        return default
+
+
+# --------------------------------------------------------------------------
+# iRacing data source
+# --------------------------------------------------------------------------
+class IRacingSource:
+    def __init__(self):
+        import irsdk  # pyirsdk
+        self.ir = irsdk.IRSDK()
+        self.connected = False
+        self._drivers_tick = -1
+        self._drivers: dict[int, dict] = {}
+        self._player_idx = -1
+        self._ref_lap = 90.0
+
+    def _check_connection(self):
+        ir = self.ir
+        if self.connected and not (ir.is_initialized and ir.is_connected):
+            self.connected = False
+            ir.shutdown()
+        elif not self.connected and ir.startup() and ir.is_initialized and ir.is_connected:
+            self.connected = True
+            self._drivers_tick = -1
+
+    def _load_drivers(self):
+        # Session YAML only changes occasionally; pyirsdk caches it, but we also
+        # only rebuild our driver table when the update counter moves.
+        tick = self.ir["SessionInfoUpdate"] if hasattr(self.ir, "__getitem__") else 0
+        if tick == self._drivers_tick:
+            return
+        self._drivers_tick = tick
+        di = self.ir["DriverInfo"] or {}
+        self._player_idx = di.get("DriverCarIdx", -1)
+        self._ref_lap = float(di.get("DriverCarEstLapTime") or 90.0)
+        self._drivers = {}
+        for d in di.get("Drivers", []):
+            if d.get("CarIsPaceCar") or d.get("IsSpectator"):
+                continue
+            cls = (d.get("CarClassShortName") or d.get("CarScreenNameShort") or "").strip()
+            self._drivers[d["CarIdx"]] = d | {"_cls": cls}
+
+    def poll(self) -> Snapshot | None:
+        self._check_connection()
+        if not self.connected:
+            return None
+        ir = self.ir
+        ir.freeze_var_buffer_latest()
+        try:
+            self._load_drivers()
+            g = lambda k: ir[k] or []
+            pos, cpos = g("CarIdxPosition"), g("CarIdxClassPosition")
+            lap, pct = g("CarIdxLap"), g("CarIdxLapDistPct")
+            est, f2 = g("CarIdxEstTime"), g("CarIdxF2Time")
+            last, best = g("CarIdxLastLapTime"), g("CarIdxBestLapTime")
+            pit, surf = g("CarIdxOnPitRoad"), g("CarIdxTrackSurface")
+
+            cars = []
+            for idx, d in self._drivers.items():
+                if idx >= len(pct):
+                    continue
+                cars.append(Car(
+                    idx=idx,
+                    name=d.get("UserName", "?"),
+                    number=str(d.get("CarNumber", "")),
+                    cls_name=d["_cls"],
+                    cls_color=_hex_color(d.get("CarClassColor"), "#ffffff"),
+                    cls_est_lap=float(d.get("CarClassEstLapTime") or 0),
+                    irating=int(d.get("IRating") or 0),
+                    lic=str(d.get("LicString") or ""),
+                    lic_color=_hex_color(d.get("LicColor")),
+                    pos=pos[idx], cls_pos=cpos[idx], lap=lap[idx], pct=pct[idx],
+                    est_time=est[idx], f2_time=f2[idx],
+                    last_lap=last[idx], best_lap=best[idx],
+                    on_pit=bool(pit[idx]),
+                    in_world=surf[idx] != -1 and pct[idx] >= 0,
+                    is_player=idx == self._player_idx,
+                ))
+
+            sess_num = ir["SessionNum"] or 0
+            sessions = (ir["SessionInfo"] or {}).get("Sessions", [])
+            stype = sessions[sess_num].get("SessionType", "") if sess_num < len(sessions) else ""
+            wk = ir["WeekendInfo"] or {}
+            ref = self._ref_lap
+            me = next((c for c in cars if c.is_player), None)
+            if me and me.best_lap and me.best_lap > 0:
+                ref = me.best_lap
+            return Snapshot(
+                cars=cars, player_idx=self._player_idx, ref_lap=ref,
+                session_type=stype,
+                time_remain=ir["SessionTimeRemain"] if ir["SessionTimeRemain"] is not None else -1,
+                laps_remain=ir["SessionLapsRemainEx"] if ir["SessionLapsRemainEx"] is not None else -1,
+                track=wk.get("TrackDisplayShortName", ""),
+                track_temp=str(wk.get("TrackSurfaceTemp", "")),
+            )
+        finally:
+            ir.unfreeze_var_buffer_latest()
+
+
+# --------------------------------------------------------------------------
+# Demo data source (multi-class field going round a fake track)
+# --------------------------------------------------------------------------
+class DemoSource:
+    NAMES = ["Max Holloway", "Lena Fischer", "Tom Okafor", "Kevin Price", "Ana Ruiz",
+             "Jakub Nowak", "Sam Whitley", "Yuki Tanaka", "Marco Bellini", "Chloe Martin",
+             "Oskar Lind", "Priya Shah", "Dan Mercer", "Isabel Costa", "Ben Archer",
+             "Luca Romano", "Hannah Berg", "Rory Doyle", "Felix Wagner", "Nina Petrova",
+             "Josh Carter", "Elena Vidal"]
+    CLASSES = [("GT3", "#ffda59", 98.0, 12), ("GT4", "#33ceff", 106.0, 10)]
+    LICS = [("A", "#0153db"), ("B", "#00c702"), ("C", "#fec104"), ("Pro", "#000000")]
+
+    def __init__(self):
+        rnd = random.Random(7)
+        self.t0 = time.monotonic()
+        self.cars: list[Car] = []
+        self.pace: dict[int, float] = {}
+        idx = 0
+        for cname, ccol, lap_t, n in self.CLASSES:
+            for _ in range(n):
+                lic, lcol = rnd.choice(self.LICS)
+                c = Car(idx=idx, name=self.NAMES[idx], number=str(rnd.randint(2, 99)),
+                        cls_name=cname, cls_color=ccol, cls_est_lap=lap_t,
+                        irating=rnd.randint(1200, 5200),
+                        lic=f"{lic} {rnd.uniform(1, 4.99):.2f}", lic_color=lcol)
+                self.pace[idx] = lap_t * rnd.uniform(0.985, 1.025)
+                c.pct = (1 - idx * 0.037) % 1.0
+                c.lap = 3 if c.pct > 0.5 else 4
+                c.best_lap = self.pace[idx] - rnd.uniform(0.2, 0.8)
+                c.last_lap = self.pace[idx] + rnd.uniform(-0.3, 0.6)
+                self.cars.append(c)
+                idx += 1
+        self.player = 3
+        self.cars[self.player].is_player = True
+        self._start_dist = {c.idx: c.dist for c in self.cars}
+
+    def poll(self) -> Snapshot:
+        t = time.monotonic() - self.t0
+        for c in self.cars:
+            p = self.pace[c.idx]
+            d = self._start_dist[c.idx] + t / p + 0.004 * math.sin(t / 7 + c.idx)
+            c.lap, c.pct = int(d), d % 1.0
+            c.est_time = c.pct * c.cls_est_lap
+            c.on_pit = 0.97 < (d * 0.31 + c.idx * 0.13) % 3 < 1.0 and c.idx % 5 == 0
+        for cls in {c.cls_name for c in self.cars}:
+            members = sorted((c for c in self.cars if c.cls_name == cls), key=lambda c: -c.dist)
+            for i, c in enumerate(members, 1):
+                c.cls_pos = i
+        overall = sorted(self.cars, key=lambda c: -c.dist)
+        leader = overall[0]
+        for i, c in enumerate(overall, 1):
+            c.pos = i
+            c.f2_time = (leader.dist - c.dist) * self.pace[leader.idx]
+        return Snapshot(cars=self.cars, player_idx=self.player, ref_lap=self.pace[self.player],
+                        session_type="Race", time_remain=max(0, 2700 - t),
+                        track="Spa", track_temp="31.4 C")
+
+
+# --------------------------------------------------------------------------
+# Calculations
+# --------------------------------------------------------------------------
+@dataclass
+class RelRow:
+    car: Car
+    gap: float          # seconds, + = ahead of player on track
+    lap_diff: int       # + = car is laps ahead of player in the race
+
+
+def compute_relative(s: Snapshot, n_ahead: int, n_behind: int) -> list[RelRow]:
+    me = s.player()
+    if not me or not me.in_world:
+        return []
+    ref = s.ref_lap or 90.0
+    rows = []
+    for c in s.cars:
+        if not c.in_world:
+            continue
+        d = c.pct - me.pct
+        if d > 0.5:
+            d -= 1
+        elif d < -0.5:
+            d += 1
+        if c.est_time > 0 and me.est_time > 0:
+            gap = c.est_time - me.est_time
+            if gap > ref / 2:
+                gap -= ref
+            elif gap < -ref / 2:
+                gap += ref
+            if (gap > 0) != (d > 0) and abs(d) > 0.02:  # est time disagrees; trust distance
+                gap = d * ref
+        else:
+            gap = d * ref
+        lap_diff = round(c.dist - me.dist - d) if s.is_race else 0
+        rows.append(RelRow(c, 0.0 if c.is_player else gap, lap_diff))
+    ahead = sorted((r for r in rows if r.gap > 0 and not r.car.is_player), key=lambda r: r.gap)[:n_ahead]
+    behind = sorted((r for r in rows if r.gap <= 0 and not r.car.is_player), key=lambda r: -r.gap)[:n_behind]
+    mine = next(r for r in rows if r.car.is_player)
+    return list(reversed(ahead)) + [mine] + behind
+
+
+@dataclass
+class StandRow:
+    car: Car
+    cls_pos: int
+    gap: str
+    interval: str
+    is_class_header: bool = False
+    cls_count: int = 0
+
+
+def _fmt_gap(seconds: float, laps: int) -> str:
+    if laps >= 1:
+        return f"+{laps}L"
+    return f"+{seconds:.1f}" if seconds >= 0.05 else "-"
+
+
+def compute_standings(s: Snapshot, cfg: dict) -> list[StandRow]:
+    classes: dict[str, list[Car]] = {}
+    for c in s.cars:
+        classes.setdefault(c.cls_name, []).append(c)
+    # fastest class first
+    order = sorted(classes, key=lambda k: min((c.cls_est_lap or 999) for c in classes[k]))
+    out: list[StandRow] = []
+    for cls in order:
+        cars = classes[cls]
+        if s.is_race:
+            cars.sort(key=lambda c: (c.cls_pos if c.cls_pos > 0 else 999, -c.dist))
+        else:
+            cars.sort(key=lambda c: c.best_lap if c.best_lap > 0 else 9999)
+        out.append(StandRow(cars[0], 0, "", "", True, len(cars)))
+        leader = cars[0]
+        rows = []
+        for i, c in enumerate(cars):
+            ahead = cars[i - 1] if i else None
+            if s.is_race:
+                gap = _fmt_gap(c.f2_time - leader.f2_time, int(leader.dist - c.dist)) if i else "Leader"
+                interval = _fmt_gap(c.f2_time - ahead.f2_time, int(ahead.dist - c.dist)) if ahead else ""
+            else:
+                if c.best_lap > 0 and leader.best_lap > 0 and i:
+                    gap = f"+{c.best_lap - leader.best_lap:.3f}"
+                    interval = f"+{c.best_lap - ahead.best_lap:.3f}" if ahead.best_lap > 0 else ""
+                else:
+                    gap, interval = ("" if i else "Fastest"), ""
+            rows.append(StandRow(c, i + 1, gap, interval))
+        out.extend(_trim_class(rows, cfg))
+    return out
+
+
+def _trim_class(rows: list[StandRow], cfg: dict) -> list[StandRow]:
+    if len(rows) <= cfg["max_rows_per_class"]:
+        return rows
+    keep = set(range(cfg["top_per_class"]))
+    me = next((i for i, r in enumerate(rows) if r.car.is_player), None)
+    if me is not None:
+        a = cfg["around_player"]
+        keep |= set(range(max(0, me - a), min(len(rows), me + a + 1)))
+    else:
+        keep |= set(range(cfg["max_rows_per_class"]))
+    return [rows[i] for i in sorted(keep) if i < len(rows)]
+
+
+def fmt_lap(t: float) -> str:
+    if t is None or t <= 0:
+        return "--:--.---"
+    m, s = divmod(t, 60)
+    return f"{int(m)}:{s:06.3f}"
+
+
+def fmt_ir(ir: int) -> str:
+    return f"{ir / 1000:.1f}k" if ir else ""
+
+
+def fmt_clock(t: float) -> str:
+    if t is None or t < 0 or t > 360000:
+        return ""
+    h, r = divmod(int(t), 3600)
+    m, s = divmod(r, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+# --------------------------------------------------------------------------
+# UI
+# --------------------------------------------------------------------------
+BG = QColor(12, 14, 18, 215)
+ROW_ALT = QColor(255, 255, 255, 10)
+PLAYER_BG = QColor(255, 255, 255, 40)
+HEADER_BG = QColor(30, 34, 42, 235)
+TEXT = QColor(235, 238, 242)
+DIM = QColor(150, 156, 166)
+PIT = QColor(255, 170, 40)
+LAPPING_US = QColor(255, 110, 90)    # car is laps ahead of us (let them by)
+LAPPED_BY_US = QColor(90, 170, 255)  # we are laps ahead of them
+
+
+class Panel(QWidget):
+    """Frameless, translucent, always-on-top, draggable panel."""
+
+    def __init__(self, app: "OverlayApp", key: str, title: str, columns: list[tuple[str, int, str]]):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.app, self.key, self.title, self.columns = app, key, title, columns
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setWindowTitle(f"iRacing overlay - {title}")
+        self.rows: list = []
+        self.subtitle = ""
+        self._drag: QPoint | None = None
+        self.apply_font()
+        c = app.cfg[key]
+        self.move(c["x"], c["y"])
+
+    def apply_font(self):
+        self.font_ = QFont("Segoe UI", self.app.cfg["font_size"])
+        self.font_b = QFont(self.font_)
+        self.font_b.setBold(True)
+        self.font_s = QFont(self.font_)
+        self.font_s.setPointSizeF(self.font_.pointSizeF() * 0.8)
+        fm = QFontMetrics(self.font_)
+        self.row_h = int(fm.height() * 1.45)
+        self.ch = fm.horizontalAdvance("0")
+        self.width_ = sum(w for _, w, _ in self.columns) * self.ch + 16
+        self.setWindowOpacity(self.app.cfg["opacity"])
+
+    # -- drag / context menu ------------------------------------------------
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and not self.app.cfg["locked"]:
+            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self.move(e.globalPosition().toPoint() - self._drag)
+
+    def mouseReleaseEvent(self, e):
+        if self._drag is not None:
+            self._drag = None
+            self.app.cfg[self.key]["x"], self.app.cfg[self.key]["y"] = self.x(), self.y()
+            self.app.save_config()
+
+    def contextMenuEvent(self, e):
+        self.app.show_menu(e.globalPos())
+
+    # -- painting -------------------------------------------------------------
+    def set_rows(self, rows, subtitle=""):
+        self.rows, self.subtitle = rows, subtitle
+        h = self.row_h * (len(rows) + 2) + 6
+        if self.width() != self.width_ or self.height() != h:
+            self.setFixedSize(self.width_, h)
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(BG)
+        p.setPen(Qt.NoPen)
+        p.drawRoundedRect(self.rect(), 6, 6)
+        # title bar
+        p.setBrush(HEADER_BG)
+        p.drawRoundedRect(QRect(0, 0, self.width(), self.row_h + 2), 6, 6)
+        p.setFont(self.font_b)
+        p.setPen(TEXT)
+        p.drawText(QRect(10, 0, self.width() - 20, self.row_h + 2), Qt.AlignVCenter | Qt.AlignLeft, self.title)
+        p.setFont(self.font_s)
+        p.setPen(DIM)
+        p.drawText(QRect(10, 0, self.width() - 20, self.row_h + 2), Qt.AlignVCenter | Qt.AlignRight, self.subtitle)
+        # column headings
+        y = self.row_h + 4
+        x = 8
+        for name, w, align in self.columns:
+            p.drawText(QRect(x, y, w * self.ch, self.row_h), Qt.AlignVCenter | _align(align), name)
+            x += w * self.ch
+        y += self.row_h
+        for i, row in enumerate(self.rows):
+            self.paint_row(p, row, QRect(0, y, self.width(), self.row_h), i)
+            y += self.row_h
+        p.end()
+
+    def paint_row(self, p: QPainter, row, rect: QRect, i: int):
+        raise NotImplementedError
+
+    def cells(self, p: QPainter, rect: QRect, values: list[tuple[str, QColor | None, QFont | None]]):
+        x = 8
+        for (name, w, align), (text, color, font) in zip(self.columns, values):
+            p.setPen(color or TEXT)
+            p.setFont(font or self.font_)
+            r = QRect(x, rect.y(), w * self.ch - 4, rect.height())
+            p.drawText(r, Qt.AlignVCenter | _align(align),
+                       QFontMetrics(p.font()).elidedText(text, Qt.ElideRight, r.width()))
+            x += w * self.ch
+
+    def badge(self, p: QPainter, rect: QRect, col_index: int, text: str, bg: str, fg: QColor | None = None):
+        x = 8 + sum(w for _, w, _ in self.columns[:col_index]) * self.ch
+        w = self.columns[col_index][1] * self.ch - 6
+        r = QRect(x, rect.y() + 3, w, rect.height() - 6)
+        bgc = QColor(bg)
+        p.setPen(Qt.NoPen)
+        p.setBrush(bgc)
+        p.drawRoundedRect(r, 3, 3)
+        lum = 0.299 * bgc.red() + 0.587 * bgc.green() + 0.114 * bgc.blue()
+        p.setPen(fg or (QColor(0, 0, 0) if lum > 150 else QColor(255, 255, 255)))
+        p.setFont(self.font_s)
+        p.drawText(r, Qt.AlignCenter, text)
+
+
+def _align(a: str):
+    return {"l": Qt.AlignLeft, "r": Qt.AlignRight, "c": Qt.AlignHCenter}[a]
+
+
+class RelativePanel(Panel):
+    def __init__(self, app):
+        super().__init__(app, "relative", "Relative", [
+            ("P", 4, "c"), ("#", 5, "c"), ("Driver", 22, "l"), ("Class", 6, "c"),
+            ("Lic", 8, "c"), ("iR", 6, "r"), ("Gap", 8, "r")])
+
+    def paint_row(self, p, row: RelRow, rect, i):
+        c = row.car
+        if c.is_player:
+            p.fillRect(rect, PLAYER_BG)
+        elif i % 2:
+            p.fillRect(rect, ROW_ALT)
+        # class colour stripe
+        p.fillRect(QRect(rect.x() + 2, rect.y() + 2, 3, rect.height() - 4), QColor(c.cls_color))
+        name_col = TEXT
+        if row.lap_diff > 0:
+            name_col = LAPPING_US
+        elif row.lap_diff < 0:
+            name_col = LAPPED_BY_US
+        name = c.name + ("  PIT" if c.on_pit else "")
+        gap = "" if c.is_player else f"{abs(row.gap):.1f}"
+        self.cells(p, rect, [
+            (str(c.cls_pos or c.pos or ""), DIM, None),
+            ("", None, None),
+            (name, PIT if c.on_pit else name_col, self.font_b if c.is_player else None),
+            ("", None, None), ("", None, None),
+            (fmt_ir(c.irating), DIM, None),
+            (gap, name_col, self.font_b),
+        ])
+        self.badge(p, rect, 1, c.number, "#2a2f38", TEXT)
+        self.badge(p, rect, 3, c.cls_name or "-", c.cls_color)
+        self.badge(p, rect, 4, c.lic, c.lic_color)
+
+
+class StandingsPanel(Panel):
+    def __init__(self, app):
+        super().__init__(app, "standings", "Standings", [
+            ("P", 4, "c"), ("#", 5, "c"), ("Driver", 22, "l"), ("Lic", 8, "c"),
+            ("iR", 6, "r"), ("Gap", 8, "r"), ("Int", 7, "r"),
+            ("Last", 10, "r"), ("Best", 10, "r")])
+
+    def paint_row(self, p, row: StandRow, rect, i):
+        c = row.car
+        if row.is_class_header:
+            p.fillRect(rect, QColor(c.cls_color).darker(260))
+            p.fillRect(QRect(rect.x(), rect.y(), 4, rect.height()), QColor(c.cls_color))
+            p.setPen(QColor(c.cls_color))
+            p.setFont(self.font_b)
+            p.drawText(rect.adjusted(12, 0, -10, 0), Qt.AlignVCenter | Qt.AlignLeft, c.cls_name or "Class")
+            p.setPen(DIM)
+            p.setFont(self.font_s)
+            p.drawText(rect.adjusted(12, 0, -10, 0), Qt.AlignVCenter | Qt.AlignRight, f"{row.cls_count} cars")
+            return
+        if c.is_player:
+            p.fillRect(rect, PLAYER_BG)
+        elif i % 2:
+            p.fillRect(rect, ROW_ALT)
+        p.fillRect(QRect(rect.x() + 2, rect.y() + 2, 3, rect.height() - 4), QColor(c.cls_color))
+        best_overall = min((x.best_lap for x in self.app.snapshot.cars if x.best_lap > 0), default=0) \
+            if self.app.snapshot else 0
+        best_col = QColor(190, 120, 255) if c.best_lap > 0 and abs(c.best_lap - best_overall) < 1e-4 else None
+        self.cells(p, rect, [
+            (str(row.cls_pos), TEXT, self.font_b),
+            ("", None, None),
+            (c.name + ("  PIT" if c.on_pit else ""), PIT if c.on_pit else None,
+             self.font_b if c.is_player else None),
+            ("", None, None),
+            (fmt_ir(c.irating), DIM, None),
+            (row.gap, DIM, None), (row.interval, None, None),
+            (fmt_lap(c.last_lap), None, None), (fmt_lap(c.best_lap), best_col, None),
+        ])
+        self.badge(p, rect, 1, c.number, "#2a2f38", TEXT)
+        self.badge(p, rect, 3, c.lic, c.lic_color)
+
+
+class OverlayApp:
+    def __init__(self, demo: bool):
+        self.cfg = self.load_config()
+        self.source = DemoSource() if demo else IRacingSource()
+        self.snapshot: Snapshot | None = None
+        self.relative = RelativePanel(self)
+        self.standings = StandingsPanel(self)
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(100)  # 10 Hz
+        self.tick()
+        for panel in (self.relative, self.standings):
+            if self.cfg[panel.key]["visible"]:
+                panel.show()
+
+    # -- config ---------------------------------------------------------------
+    @staticmethod
+    def load_config() -> dict:
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        if CONFIG_PATH.exists():
+            try:
+                saved = json.loads(CONFIG_PATH.read_text())
+                for k, v in saved.items():
+                    if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                        cfg[k].update(v)
+                    else:
+                        cfg[k] = v
+            except (OSError, ValueError):
+                pass
+        return cfg
+
+    def save_config(self):
+        try:
+            CONFIG_PATH.write_text(json.dumps(self.cfg, indent=2))
+        except OSError:
+            pass
+
+    # -- loop -----------------------------------------------------------------
+    def tick(self):
+        try:
+            self.snapshot = self.source.poll()
+        except Exception as ex:  # keep overlay alive through odd telemetry frames
+            print("poll error:", ex, file=sys.stderr)
+            return
+        s = self.snapshot
+        if s is None:
+            for p in (self.relative, self.standings):
+                p.set_rows([], "waiting for iRacing...")
+            return
+        clock = fmt_clock(s.time_remain)
+        sub = s.session_type + (f"  {clock}" if clock else "")
+        if s.laps_remain and 0 < s.laps_remain < 32767:
+            sub += f"  {s.laps_remain} laps"
+        rc = self.cfg["relative"]
+        self.relative.set_rows(compute_relative(s, rc["ahead"], rc["behind"]),
+                               f"{s.track}  {s.track_temp}".strip())
+        self.standings.set_rows(compute_standings(s, self.cfg["standings"]), sub)
+
+    # -- menu -----------------------------------------------------------------
+    def show_menu(self, pos):
+        m = QMenu()
+        lock = QAction("Lock positions", m, checkable=True, checked=self.cfg["locked"])
+        lock.triggered.connect(lambda v: self._set("locked", v))
+        m.addAction(lock)
+        for panel in (self.relative, self.standings):
+            a = QAction(f"Show {panel.title}", m, checkable=True, checked=panel.isVisible())
+            a.triggered.connect(lambda v, p=panel: self._toggle(p, v))
+            m.addAction(a)
+        om = m.addMenu("Opacity")
+        for o in (0.6, 0.75, 0.9, 1.0):
+            om.addAction(f"{int(o * 100)}%", lambda o=o: self._set("opacity", o, refont=True))
+        fm = m.addMenu("Text size")
+        for f in (9, 10, 11, 12, 14, 16):
+            fm.addAction(str(f), lambda f=f: self._set("font_size", f, refont=True))
+        m.addSeparator()
+        m.addAction("Quit", QApplication.quit)
+        m.exec(pos)
+
+    def _toggle(self, panel, visible):
+        panel.setVisible(visible)
+        self.cfg[panel.key]["visible"] = visible
+        self.save_config()
+
+    def _set(self, key, value, refont=False):
+        self.cfg[key] = value
+        if refont:
+            for p in (self.relative, self.standings):
+                p.apply_font()
+            self.tick()
+        self.save_config()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="iRacing relative + standings overlay")
+    ap.add_argument("--demo", action="store_true", help="run with a simulated field")
+    args = ap.parse_args()
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    _ = OverlayApp(args.demo)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
