@@ -6,7 +6,7 @@ A lightweight overlay in the style of RaceLab. It reads iRacing's live telemetry
 ![Standings](assets/preview_standings.png)
 
 ## Quick start (no Python needed)
-Download `iRacingOverlay-windows.zip` from the **Releases** page and unzip it. Run `Demo.bat` to see a simulated race, or `iRacingOverlay.exe` for the real thing. Windows SmartScreen may warn you because the exe isn't signed: choose *More info → Run anyway*.
+Download `iRacingOverlay-windows.zip` from the **Releases** page and unzip it. Keep the whole `iRacingOverlay` folder together, because the exe needs the `_internal` folder beside it. Run `Demo.bat` to see a simulated race, or `iRacingOverlay.exe` for the real thing. Windows SmartScreen may warn you because the exe isn't signed: choose *More info → Run anyway*.
 
 Every push to `main` updates the **Latest build** release. Pushing a `v*` tag (e.g. `v0.1.0`) creates a versioned release.
 
