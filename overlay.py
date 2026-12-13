@@ -86,6 +86,9 @@ class Snapshot:
     fuel: float = -1.0
     flags: int = 0
     session_num: int = 0
+    session_state: int = 4     # irsdk SessionState: 3 parade, 4 racing, 5 chequered, 6 cool-down
+    session_time: float = 0.0
+    gap_fn: object = None      # set by RaceTracker: gap_fn(car_behind, car_ahead) -> seconds | None
 
     @property
     def is_race(self) -> bool:
@@ -208,6 +211,8 @@ class IRacingSource:
                 fuel=ir["FuelLevel"] if ir["FuelLevel"] is not None else -1.0,
                 flags=ir["SessionFlags"] or 0,
                 session_num=sess_num,
+                session_state=ir["SessionState"] or 0,
+                session_time=ir["SessionTime"] or 0.0,
             )
         finally:
             ir.unfreeze_var_buffer_latest()
@@ -257,8 +262,9 @@ class DemoSource:
             c.lap, c.pct = int(d), d % 1.0
             c.est_time = c.pct * c.cls_est_lap
             c.on_pit = 0.97 < (d * 0.31 + c.idx * 0.13) % 3 < 1.0 and c.idx % 5 == 0
+        # Like iRacing, official positions only change when cars cross the line
         for cls in {c.cls_name for c in self.cars}:
-            members = sorted((c for c in self.cars if c.cls_name == cls), key=lambda c: -c.dist)
+            members = sorted((c for c in self.cars if c.cls_name == cls), key=lambda c: -c.lap)
             for i, c in enumerate(members, 1):
                 c.cls_pos = i
         overall = sorted(self.cars, key=lambda c: -c.dist)
@@ -274,7 +280,8 @@ class DemoSource:
                         session_type="Race", time_remain=max(0, 2700 - t),
                         track="Spa", track_temp="31.4 C",
                         incidents=2 + int(t / 150), inc_limit="17", laps_total=-1,
-                        fuel=max(0.0, 95.0 - me.dist * 3.1), flags=flags)
+                        fuel=max(0.0, 95.0 - me.dist * 3.1), flags=flags,
+                        session_state=4, session_time=t)
 
 
 # --------------------------------------------------------------------------
@@ -345,7 +352,7 @@ def compute_standings(s: Snapshot, cfg: dict) -> list[StandRow]:
     for cls in order:
         cars = classes[cls]
         if s.is_race:
-            cars.sort(key=lambda c: (c.cls_pos if c.cls_pos > 0 else 999, -c.dist))
+            cars.sort(key=lambda c: (c.cls_pos if c.cls_pos > 0 else 999, -c.dist, c.idx))
         else:
             cars.sort(key=lambda c: c.best_lap if c.best_lap > 0 else 9999)
         out.append(StandRow(cars[0], 0, "", "", True, len(cars)))
@@ -354,8 +361,8 @@ def compute_standings(s: Snapshot, cfg: dict) -> list[StandRow]:
         for i, c in enumerate(cars):
             ahead = cars[i - 1] if i else None
             if s.is_race:
-                gap = _fmt_gap(c.f2_time - leader.f2_time, int(leader.dist - c.dist)) if i else "Leader"
-                interval = _fmt_gap(c.f2_time - ahead.f2_time, int(ahead.dist - c.dist)) if ahead else ""
+                gap = _race_gap(s, c, leader) if i else "Leader"
+                interval = _race_gap(s, c, ahead) if ahead else ""
             else:
                 if c.best_lap > 0 and leader.best_lap > 0 and i:
                     gap = f"+{c.best_lap - leader.best_lap:.3f}"
@@ -365,6 +372,16 @@ def compute_standings(s: Snapshot, cfg: dict) -> list[StandRow]:
             rows.append(StandRow(c, i + 1, gap, interval))
         out.extend(_trim_class(rows, cfg))
     return out
+
+
+def _race_gap(s: Snapshot, behind: Car, ahead: Car) -> str:
+    laps = int(ahead.dist - behind.dist)
+    if laps >= 1:
+        return f"+{laps}L"
+    secs = s.gap_fn(behind, ahead) if s.gap_fn else None
+    if secs is None:  # no shared checkpoint yet (e.g. first moments): estimate from distance
+        secs = max(0.0, (ahead.dist - behind.dist) * (s.ref_lap or 90))
+    return _fmt_gap(secs, 0)
 
 
 def _trim_class(rows: list[StandRow], cfg: dict) -> list[StandRow]:
@@ -378,6 +395,75 @@ def _trim_class(rows: list[StandRow], cfg: dict) -> list[StandRow]:
     else:
         keep |= set(range(cfg["max_rows_per_class"]))
     return [rows[i] for i in sorted(keep) if i < len(rows)]
+
+
+class RaceTracker:
+    """Live race order + gaps.
+
+    iRacing's CarIdxPosition / CarIdxClassPosition / CarIdxF2Time only update when a
+    car crosses the start/finish line (and are 0 on the opening lap), so ordering by
+    them lags reality. Instead we order by distance travelled (lap + lap %), and time
+    each car through CHECKPOINTS points per lap, so a gap is the difference in when
+    two cars passed the same point - the way timing screens do it.
+    """
+    CHECKPOINTS = 100
+    KEEP = 300  # checkpoints of history per car (~3 laps)
+
+    def __init__(self):
+        self.reset(None)
+
+    def reset(self, session):
+        self.session = session
+        self.last: dict[int, tuple[float, float]] = {}    # idx -> (dist, time)
+        self.times: dict[int, dict[int, float]] = {}      # idx -> {checkpoint: time}
+        self.dist: dict[int, float] = {}                  # last valid distance per car
+
+    def update(self, s: Snapshot):
+        if s.session_num != self.session:
+            self.reset(s.session_num)
+        if not s.is_race:
+            return
+        now = s.session_time
+        for c in s.cars:
+            if c.pct < 0 or c.lap < 0:      # off-world / towing: hold last known distance
+                continue
+            d = c.lap + c.pct
+            prev = self.last.get(c.idx)
+            if prev and d >= prev[0] and d - prev[0] < 0.5 and now > prev[1]:
+                d0, t0 = prev
+                times = self.times.setdefault(c.idx, {})
+                for cp in range(int(d0 * self.CHECKPOINTS) + 1, int(d * self.CHECKPOINTS) + 1):
+                    frac = (cp / self.CHECKPOINTS - d0) / (d - d0) if d > d0 else 1.0
+                    times[cp] = t0 + frac * (now - t0)          # interpolate crossing time
+                if len(times) > self.KEEP:
+                    for k in sorted(times)[:len(times) - self.KEEP]:
+                        del times[k]
+            self.last[c.idx] = (d, now)
+            self.dist[c.idx] = d
+
+        # Live positions while racing; before the start and after the chequered
+        # flag the official order (grid / finishing order) is the right one.
+        if s.session_state == 4:
+            live = [c for c in s.cars if c.idx in self.dist]
+            live.sort(key=lambda c: -self.dist[c.idx])
+            for i, c in enumerate(live, 1):
+                c.pos = i
+            for cls in {c.cls_name for c in live}:
+                for i, c in enumerate((x for x in live if x.cls_name == cls), 1):
+                    c.cls_pos = i
+        s.gap_fn = self.gap
+
+    def gap(self, behind: Car, ahead: Car) -> float | None:
+        tb, ta = self.times.get(behind.idx), self.times.get(ahead.idx)
+        if not tb or not ta:
+            return None
+        cp = max(tb)
+        if cp not in ta:
+            return None
+        return max(0.0, tb[cp] - ta[cp])
+
+    def live_dist(self, c: Car) -> float:
+        return self.dist.get(c.idx, c.dist)
 
 
 class FuelTracker:
@@ -764,6 +850,7 @@ class OverlayApp:
         self.source = DemoSource() if demo else IRacingSource()
         self.snapshot: Snapshot | None = None
         self.fuel = FuelTracker()
+        self.race = RaceTracker()
         self.relative = RelativePanel(self)
         self.standings = StandingsPanel(self)
         self.timer = QTimer()
@@ -810,6 +897,7 @@ class OverlayApp:
                 p.title_tint = None
                 p.set_rows([], "waiting for iRacing...")
             return
+        self.race.update(s)
         me = s.player()
         if me:
             self.fuel.update(s, me)
