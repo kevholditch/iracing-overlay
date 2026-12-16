@@ -31,6 +31,12 @@ jobs:
           Pop-Location
           pip install $env:RUNNER_TEMP/pyinstaller
 
+      - name: Stamp version
+        shell: pwsh
+        run: |
+          $v = "build ${{ github.run_number }} (" + "${{ github.sha }}".Substring(0,7) + ", " + (Get-Date -Format 'd MMM yyyy') + ")"
+          Set-Content -Path _version.py -Value "VERSION = '$v'"
+
       - name: Build exe
         run: pyinstaller --noconfirm --onedir --windowed --noupx --name iRacingOverlay overlay.py
 

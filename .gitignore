@@ -4,3 +4,5 @@ build/
 dist/
 *.spec
 overlay_config.json
+_version.py
+overlay.log*

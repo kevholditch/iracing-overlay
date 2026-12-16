@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import logging.handlers
 import math
+import os
 import random
 import sys
 import time
@@ -26,6 +29,24 @@ from PySide6.QtWidgets import QApplication, QMenu, QWidget
 # When packaged as an .exe, keep the config next to the .exe (not in the temp unpack dir)
 _BASE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
 CONFIG_PATH = _BASE_DIR / "overlay_config.json"
+LOG_PATH = _BASE_DIR / "overlay.log"
+
+try:
+    from _version import VERSION  # written by the GitHub build
+except ImportError:
+    VERSION = "dev"
+
+log = logging.getLogger("overlay")
+
+
+def setup_logging():
+    log.setLevel(logging.INFO)
+    try:
+        h = logging.handlers.RotatingFileHandler(LOG_PATH, maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        log.addHandler(h)
+    except OSError:
+        pass
 
 DEFAULT_CONFIG = {
     "opacity": 0.9,
@@ -86,6 +107,7 @@ class Snapshot:
     fuel: float = -1.0
     flags: int = 0
     session_num: int = 0
+    session_key: tuple = ()    # changes whenever we're in a different session (new sim, new sub-session)
     session_state: int = 4     # irsdk SessionState: 3 parade, 4 racing, 5 chequered, 6 cool-down
     session_time: float = 0.0
     gap_fn: object = None      # set by RaceTracker: gap_fn(car_behind, car_ahead) -> seconds | None
@@ -111,31 +133,67 @@ def _hex_color(v, default="#888888") -> str:
 # iRacing data source
 # --------------------------------------------------------------------------
 class IRacingSource:
-    def __init__(self):
-        import irsdk  # pyirsdk
-        self.ir = irsdk.IRSDK()
+    STALL_SECONDS = 5
+
+    def __init__(self, ir=None):
+        if ir is None:
+            import irsdk  # pyirsdk
+            ir = irsdk.IRSDK()
+        self.ir = ir
         self.connected = False
-        self._drivers_tick = -1
+        self.conn_id = 0
+        self._drivers_siu = None
         self._drivers: dict[int, dict] = {}
         self._player_idx = -1
         self._ref_lap = 90.0
+        self._last_siu = 0
+        self._last_sim_tick = None
+        self._tick_changed_at = 0.0
+
+    def _disconnect(self, reason: str):
+        log.info("disconnect: %s", reason)
+        self.connected = False
+        self.ir.shutdown()
 
     def _check_connection(self):
         ir = self.ir
-        if self.connected and not (ir.is_initialized and ir.is_connected):
-            self.connected = False
-            ir.shutdown()
-        elif not self.connected and ir.startup() and ir.is_initialized and ir.is_connected:
+        if self.connected:
+            if not (ir.is_initialized and ir.is_connected):
+                self._disconnect("sim closed")
+            else:
+                # iRacing launches a new sim for every session you join. If that happens
+                # without us seeing a disconnect, pyirsdk keeps serving the PREVIOUS
+                # session's driver list (its YAML cache only refreshes when the update
+                # counter goes up, and a new sim restarts it). Detect that and reconnect.
+                siu = ir.session_info_update
+                sim_tick = ir["SessionTick"]
+                now = time.monotonic()
+                if siu < self._last_siu:
+                    self._disconnect(f"new sim detected (session info counter {self._last_siu} -> {siu})")
+                elif sim_tick is not None and self._last_sim_tick is not None and sim_tick < self._last_sim_tick:
+                    self._disconnect(f"new sim detected (tick {self._last_sim_tick} -> {sim_tick})")
+                else:
+                    if sim_tick != self._last_sim_tick:
+                        self._tick_changed_at = now
+                    elif now - self._tick_changed_at > self.STALL_SECONDS:
+                        self._disconnect("telemetry stalled")
+                    if self.connected:
+                        self._last_siu, self._last_sim_tick = siu, sim_tick
+        if not self.connected and ir.startup() and ir.is_initialized and ir.is_connected:
             self.connected = True
-            self._drivers_tick = -1
+            self.conn_id += 1
+            self._drivers_siu = None
+            self._last_siu, self._last_sim_tick = 0, None
+            self._tick_changed_at = time.monotonic()
+            log.info("connected to iRacing (connection %d)", self.conn_id)
 
     def _load_drivers(self):
-        # Session YAML only changes occasionally; pyirsdk caches it, but we also
-        # only rebuild our driver table when the update counter moves.
-        tick = self.ir["SessionInfoUpdate"] if hasattr(self.ir, "__getitem__") else 0
-        if tick == self._drivers_tick:
+        # Driver list lives in the session YAML; rebuild it whenever iRacing bumps the
+        # session-info counter (drivers joining/leaving, new session, etc.).
+        siu = self.ir.session_info_update
+        if siu == self._drivers_siu:
             return
-        self._drivers_tick = tick
+        self._drivers_siu = siu
         di = self.ir["DriverInfo"] or {}
         self._player_idx = di.get("DriverCarIdx", -1)
         self._ref_lap = float(di.get("DriverCarEstLapTime") or 90.0)
@@ -145,6 +203,8 @@ class IRacingSource:
                 continue
             cls = (d.get("CarClassShortName") or d.get("CarScreenNameShort") or "").strip()
             self._drivers[d["CarIdx"]] = d | {"_cls": cls}
+        log.info("driver list loaded: %d cars, player idx %s (session info %s)",
+                 len(self._drivers), self._player_idx, siu)
 
     def poll(self) -> Snapshot | None:
         self._check_connection()
@@ -211,6 +271,7 @@ class IRacingSource:
                 fuel=ir["FuelLevel"] if ir["FuelLevel"] is not None else -1.0,
                 flags=ir["SessionFlags"] or 0,
                 session_num=sess_num,
+                session_key=(self.conn_id, ir["SessionUniqueID"], sess_num),
                 session_state=ir["SessionState"] or 0,
                 session_time=ir["SessionTime"] or 0.0,
             )
@@ -419,8 +480,9 @@ class RaceTracker:
         self.dist: dict[int, float] = {}                  # last valid distance per car
 
     def update(self, s: Snapshot):
-        if s.session_num != self.session:
-            self.reset(s.session_num)
+        key = s.session_key or (s.session_num,)
+        if key != self.session:
+            self.reset(key)
         if not s.is_race:
             return
         now = s.session_time
@@ -477,8 +539,9 @@ class FuelTracker:
         self._session = None
 
     def update(self, s: Snapshot, me: Car):
-        if s.session_num != self._session:
-            self.samples, self._last_lap, self._last_fuel, self._session = [], None, None, s.session_num
+        key = s.session_key or (s.session_num,)
+        if key != self._session:
+            self.samples, self._last_lap, self._last_fuel, self._session = [], None, None, key
         if s.fuel < 0 or me.lap_completed < 0:
             return
         if self._last_lap is not None and me.lap_completed == self._last_lap + 1 and self._last_fuel is not None:
@@ -851,6 +914,8 @@ class OverlayApp:
         self.snapshot: Snapshot | None = None
         self.fuel = FuelTracker()
         self.race = RaceTracker()
+        self._last_err = 0.0
+        self._last_heartbeat = 0.0
         self.relative = RelativePanel(self)
         self.standings = StandingsPanel(self)
         self.timer = QTimer()
@@ -886,11 +951,23 @@ class OverlayApp:
     # -- loop -----------------------------------------------------------------
     def tick(self):
         try:
-            self.snapshot = self.source.poll()
-        except Exception as ex:  # keep overlay alive through odd telemetry frames
-            print("poll error:", ex, file=sys.stderr)
-            return
+            self._tick()
+        except Exception:  # keep the overlay alive, but record what went wrong
+            now = time.monotonic()
+            if now - self._last_err > 10:
+                self._last_err = now
+                log.exception("update failed")
+
+    def _tick(self):
+        self.snapshot = self.source.poll()
         s = self.snapshot
+        now = time.monotonic()
+        if s and now - self._last_heartbeat > 30:
+            self._last_heartbeat = now
+            me = s.player()
+            log.info("heartbeat: %s, state %s, %d cars, player P%s lap %s, key %s",
+                     s.session_type, s.session_state, len(s.cars),
+                     me.cls_pos if me else "?", me.lap if me else "?", s.session_key)
         if s is None:
             self.standings.set_bar([])
             for p in (self.relative, self.standings):
@@ -916,6 +993,11 @@ class OverlayApp:
     # -- menu -----------------------------------------------------------------
     def show_menu(self, pos):
         m = QMenu()
+        ver = QAction(f"iRacing Overlay  {VERSION}", m)
+        ver.setEnabled(False)
+        m.addAction(ver)
+        m.addAction("Open log file", lambda: os.startfile(LOG_PATH) if hasattr(os, "startfile") else None)
+        m.addSeparator()
         lock = QAction("Lock positions", m, checkable=True, checked=self.cfg["locked"])
         lock.triggered.connect(lambda v: self._set("locked", v))
         m.addAction(lock)
@@ -951,6 +1033,8 @@ def main():
     ap = argparse.ArgumentParser(description="iRacing relative + standings overlay")
     ap.add_argument("--demo", action="store_true", help="run with a simulated field")
     args = ap.parse_args()
+    setup_logging()
+    log.info("starting iRacing Overlay %s%s", VERSION, " (demo)" if args.demo else "")
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     _ = OverlayApp(args.demo)
